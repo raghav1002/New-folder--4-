@@ -36,7 +36,7 @@ import { cn } from '@/lib/utils';
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { user, isAuthenticated, logout } = useAuthStore();
+  const { user, isAuthenticated, logout, setUser, setLoading } = useAuthStore();
   const { 
     personas, setPersonas, 
     tasks, addTask, 
@@ -53,23 +53,43 @@ export default function DashboardPage() {
     title: '',
     description: '',
     relation: '',
-    purpose: 'memorial' as const,
+    purpose: 'memorial' as 'memorial' | 'companion',
   });
 
-  // Initialize personas from localStorage on mount
+  // Restore user session on mount
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      // Tasks are already managed by zustand persist - no manual loading needed
-      setInitialized(true);
-    }
-  }, [setPersonas]);
-
-  const handleLogout = () => {
-    logout();
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
-    router.push('/');
-  };
+    const restoreSession = async () => {
+      try {
+        const token = localStorage.getItem('access_token');
+        if (token) {
+          const response = await fetch('/api/auth/me', {
+            headers: {
+              'Authorization': `Bearer ${token}`,
+            },
+          });
+          
+          if (response.ok) {
+            const data = await response.json();
+            if (data.success && data.data?.user) {
+              setUser(data.data.user);
+              console.log('Session restored for:', data.data.user.email);
+            }
+          } else {
+            localStorage.removeItem('access_token');
+            localStorage.removeItem('refresh_token');
+            localStorage.removeItem('auth-storage');
+          }
+        }
+      } catch (error) {
+        console.error('Failed to restore session:', error);
+      } finally {
+        setLoading(false);
+        setInitialized(true);
+      }
+    };
+    
+    restoreSession();
+  }, [setUser, setLoading]);
 
   // Load personas from API on mount only if not already loaded
   useEffect(() => {
@@ -90,20 +110,40 @@ export default function DashboardPage() {
       }
       // Only load from API if no persisted data
       loadPersonas();
+    } else if (!isAuthenticated && initialized) {
+      // User not authenticated, redirect to login after a brief delay
+      console.log('User not authenticated, redirecting to login...');
     }
   }, [isAuthenticated, initialized]);
 
   const loadPersonas = async () => {
     try {
       const response = await apiClient.listPersonas();
-      if (response.data.data) {
+      console.log('API Response:', response);
+      if (response.data && response.data.data) {
         const personasData = response.data.data as any[];
+        console.log('Loaded personas:', personasData.length);
         // Preserve existing tasks by merging - only update personas, don't touch tasks
         setPersonas(personasData);
+      } else {
+        console.log('No personas data in response');
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to load personas:', error);
+      if (error.response?.status === 401) {
+        // Token expired, redirect to login
+        handleLogout();
+      } else {
+        toast.error('Failed to load personas');
+      }
     }
+  };
+
+  const handleLogout = () => {
+    logout();
+    localStorage.removeItem('access_token');
+    localStorage.removeItem('refresh_token');
+    router.push('/');
   };
 
   const handleCreatePersona = async (e?: React.FormEvent) => {
@@ -167,64 +207,61 @@ export default function DashboardPage() {
       
       sampleTasks.forEach(task => addTask(task));
       
-      setShowCreateModal(false);
-      setFormData({ title: '', description: '', relation: '', purpose: 'memorial' });
+      toast.success('Persona created successfully!');
       
-      toast.success('Persona created!');
+      // Close modal if opened via form
+      if (e) {
+        setShowCreateModal(false);
+        setFormData({
+          title: '',
+          description: '',
+          relation: '',
+          purpose: 'memorial',
+        });
+      }
       
-      // Redirect to chats page instead of persona detail
+      // Navigate to the new persona's chat page
       router.push(`/dashboard/chats?persona=${newPersona.id}`);
-    } catch (error: unknown) {
-      const err = error as { response?: { data?: { error?: { message?: string } } } };
-      toast.error(err.response?.data?.error?.message || 'Failed to create persona');
+    } catch (error) {
+      console.error('Failed to create persona:', error);
+      toast.error('Failed to create persona. Please try again.');
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleDeletePersona = async (personaId: string, e: React.MouseEvent) => {
+    e.preventDefault();
     e.stopPropagation();
     
-    if (!confirm('Are you sure you want to delete this persona? All associated tasks and memories will be removed.')) {
+    if (!confirm('Are you sure you want to delete this persona? This action cannot be undone.')) {
       return;
     }
     
     try {
-      console.log('Deleting persona:', personaId);
       await apiClient.deletePersona(personaId);
-      console.log('API delete successful, removing from store...');
       removePersona(personaId);
-      console.log('Persona removed from store');
-      
-      // Force refresh from localStorage to ensure consistency
-      const storedData = localStorage.getItem('persona-storage');
-      if (storedData) {
-        const parsed = JSON.parse(storedData);
-        if (parsed.state) {
-          // Filter out the deleted persona and its tasks
-          parsed.state.personas = parsed.state.personas.filter((p: any) => p.id !== personaId);
-          parsed.state.tasks = parsed.state.tasks.filter((t: any) => t.persona_id !== personaId);
-          localStorage.setItem('persona-storage', JSON.stringify(parsed));
-          console.log('localStorage updated:', parsed.state.tasks.length, 'tasks remaining');
-        }
-      }
-      
       toast.success('Persona deleted successfully');
+      
+      // If the deleted persona was the current persona, clear it
+      if (currentPersona?.id === personaId) {
+        setCurrentPersona(null);
+      }
     } catch (error) {
       console.error('Failed to delete persona:', error);
       toast.error('Failed to delete persona');
     }
   };
 
-  const getTasksForPersona = (personaId: string): Task[] => {
-    return tasks.filter(t => t.persona_id === personaId);
+  const getTasksForPersona = (personaId: string) => {
+    return tasks.filter(task => task.persona_id === personaId);
   };
 
   const getTaskIcon = (type: string) => {
     switch (type.toLowerCase()) {
       case 'upload memories':
-      case 'upload':
-        return Upload;
+      case 'memories':
+        return FileText;
       case 'voice recording':
       case 'voice':
         return Mic;
@@ -232,29 +269,27 @@ export default function DashboardPage() {
       case 'avatar':
         return Image;
       default:
-        return FileText;
+        return Clock;
     }
   };
 
-  if (!isAuthenticated) {
+  if (!initialized) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-surface-950">
+      <div className="min-h-screen bg-surface-950 flex items-center justify-center">
         <div className="text-center">
-          <h1 className="text-2xl font-bold text-white mb-4">Please sign in to continue</h1>
-          <Link href="/login" className="btn-primary">
-            Sign In
-          </Link>
+          <Loader2 className="w-8 h-8 text-beyond-purple animate-spin mx-auto mb-4" />
+          <p className="text-surface-400">Loading...</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-surface-950">
+    <div className="min-h-screen bg-surface-950 flex">
       {/* Sidebar */}
       <aside className="fixed left-0 top-0 h-full w-64 bg-surface-900/50 backdrop-blur-xl border-r border-surface-800/50 p-4">
         <div className="flex items-center space-x-2 mb-8 px-2">
-          <Link href="/" className="flex items-center space-x-2">
+          <Link href="/dashboard" className="flex items-center space-x-2">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-beyond-purple to-beyond-pink flex items-center justify-center">
               <Sparkles className="w-6 h-6 text-white" />
             </div>
@@ -262,109 +297,30 @@ export default function DashboardPage() {
           </Link>
         </div>
 
+        <button 
+          onClick={() => handleCreatePersona()}
+          className="w-full btn-primary flex items-center justify-center space-x-2 mb-6"
+        >
+          <Plus className="w-5 h-5" />
+          <span>Create Persona</span>
+        </button>
+
         <nav className="space-y-2">
-          <Link 
-            href="/dashboard"
-            className="flex items-center space-x-3 px-4 py-3 rounded-xl bg-beyond-purple/20 text-white"
+          <button 
+            onClick={() => router.push('/dashboard')}
+            className="w-full flex items-center space-x-3 px-4 py-3 rounded-xl bg-beyond-purple/20 text-white"
           >
             <Users className="w-5 h-5" />
             <span>Personas</span>
-          </Link>
-          <Link 
-            href="/dashboard/chats"
-            className="flex items-center space-x-3 px-4 py-3 rounded-xl text-surface-400 hover:text-white hover:bg-surface-800/50 transition-colors"
+          </button>
+          <button 
+            onClick={() => router.push('/dashboard/chats')}
+            className="w-full flex items-center space-x-3 px-4 py-3 rounded-xl text-surface-400 hover:text-white hover:bg-surface-800/50 transition-colors"
           >
             <MessageCircle className="w-5 h-5" />
             <span>Chats</span>
-          </Link>
-          <Link 
-            href="/dashboard/settings"
-            className="flex items-center space-x-3 px-4 py-3 rounded-xl text-surface-400 hover:text-white hover:bg-surface-800/50 transition-colors"
-          >
-            <Settings className="w-5 h-5" />
-            <span>Settings</span>
-          </Link>
-        </nav>
-
-        {/* User Tab - Collapsible */}
-        <div className="mt-auto pt-4 border-t border-surface-800/50">
-          <button 
-            onClick={() => setShowUserMenu(!showUserMenu)}
-            className="w-full flex items-center space-x-3 px-4 py-3 rounded-xl text-surface-400 hover:text-white hover:bg-surface-800/50 transition-colors"
-          >
-            <UserIcon className="w-5 h-5" />
-            <span>User</span>
-            <ChevronDown className={`w-4 h-4 ml-auto transition-transform ${showUserMenu ? 'rotate-180' : ''}`} />
           </button>
-          
-          <AnimatePresence>
-            {showUserMenu && (
-              <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                className="space-y-2 mt-2 overflow-hidden"
-              >
-                {/* User Info */}
-                <div className="flex items-center space-x-3 px-4 py-3 rounded-xl bg-surface-800/50">
-                  <div className="w-10 h-10 rounded-full bg-gradient-to-br from-beyond-purple to-beyond-pink flex items-center justify-center">
-                    <span className="text-white font-semibold">
-                      {user?.name?.charAt(0)?.toUpperCase() || 'U'}
-                    </span>
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-white font-medium truncate">{user?.name || 'User'}</p>
-                    <p className="text-surface-400 text-sm truncate">{user?.email}</p>
-                  </div>
-                </div>
-                
-                {/* Menu Options */}
-                <Link 
-                  href="/dashboard/settings?tab=privacy"
-                  className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
-                >
-                  <Shield className="w-4 h-4" />
-                  <span>Privacy Policy</span>
-                </Link>
-                <Link 
-                  href="/dashboard/settings?tab=terms"
-                  className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
-                >
-                  <File className="w-4 h-4" />
-                  <span>Terms of Service</span>
-                </Link>
-                <Link 
-                  href="/dashboard/settings?tab=contact"
-                  className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
-                >
-                  <Mail className="w-4 h-4" />
-                  <span>Contact</span>
-                </Link>
-                <Link 
-                  href="/dashboard/settings?tab=help"
-                  className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
-                >
-                  <HelpCircle className="w-4 h-4" />
-                  <span>Help & Support</span>
-                </Link>
-                <Link 
-                  href="/dashboard/settings?tab=notifications"
-                  className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
-                >
-                  <Bell className="w-4 h-4" />
-                  <span>Notifications</span>
-                </Link>
-                <button 
-                  onClick={handleLogout}
-                  className="w-full flex items-center space-x-3 px-4 py-2 rounded-lg text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
-                >
-                  <LogOut className="w-4 h-4" />
-                  <span>Sign Out</span>
-                </button>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
+        </nav>
 
         {/* Personas in Sidebar */}
         {personas.length > 0 && (
@@ -562,7 +518,7 @@ export default function DashboardPage() {
                                 <div className="h-1.5 bg-surface-700 rounded-full overflow-hidden">
                                   <div 
                                     className={cn(
-                                      'h-full transition-all duration-300',
+                                      'h-full rounded-full transition-all',
                                       task.status === 'completed' ? 'bg-emerald-500' :
                                       task.status === 'processing' ? 'bg-blue-500' :
                                       'bg-surface-600'
@@ -584,120 +540,220 @@ export default function DashboardPage() {
         </div>
       </main>
 
-      {/* Create Persona Modal */}
-      {showCreateModal && (
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="bg-surface-900 rounded-2xl border border-surface-800 w-full max-w-lg p-6"
+      {/* User Menu */}
+      <AnimatePresence>
+        {showUserMenu && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50"
+            onClick={() => setShowUserMenu(false)}
           >
-            <div className="flex items-center justify-between mb-6">
-              <h2 className="text-2xl font-bold text-white">Create New Persona</h2>
-              <button 
-                onClick={() => setShowCreateModal(false)}
-                className="text-surface-400 hover:text-white"
+            <div className="absolute right-4 top-20 w-64 bg-surface-900 border border-surface-800 rounded-xl shadow-xl overflow-hidden">
+              <div className="p-4 border-b border-surface-800">
+                <p className="text-sm text-surface-400">Signed in as</p>
+                <p className="font-medium text-white truncate">{user?.email}</p>
+              </div>
+              
+              {/* Menu Options */}
+              <Link 
+                href="/dashboard/settings?tab=privacy"
+                className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
               >
-                ×
+                <Shield className="w-4 h-4" />
+                <span>Privacy Policy</span>
+              </Link>
+              <Link 
+                href="/dashboard/settings?tab=terms"
+                className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
+              >
+                <File className="w-4 h-4" />
+                <span>Terms of Service</span>
+              </Link>
+              <Link 
+                href="/dashboard/settings?tab=contact"
+                className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
+              >
+                <Mail className="w-4 h-4" />
+                <span>Contact</span>
+              </Link>
+              <Link 
+                href="/dashboard/settings?tab=help"
+                className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
+              >
+                <HelpCircle className="w-4 h-4" />
+                <span>Help & Support</span>
+              </Link>
+              <Link 
+                href="/dashboard/settings?tab=notifications"
+                className="flex items-center space-x-3 px-4 py-2 rounded-lg text-surface-400 hover:text-white hover:bg-surface-800/30 transition-colors"
+              >
+                <Bell className="w-4 h-4" />
+                <span>Notifications</span>
+              </Link>
+              <button 
+                onClick={handleLogout}
+                className="w-full flex items-center space-x-3 px-4 py-2 rounded-lg text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out</span>
               </button>
             </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-            <form onSubmit={handleCreatePersona} className="space-y-6">
-              <div>
-                <label className="block text-sm font-medium text-surface-300 mb-2">
-                  Persona Name *
-                </label>
-                <input
-                  type="text"
-                  value={formData.title}
-                  onChange={(e) => setFormData({ ...formData, title: e.target.value })}
-                  className="w-full px-4 py-3 bg-surface-800 border border-surface-700 rounded-xl text-white placeholder-surface-500 focus:outline-none focus:ring-2 focus:ring-beyond-purple"
-                  placeholder="e.g., Grandma Sarah"
-                />
+      {/* User Avatar Button */}
+      <button
+        onClick={() => setShowUserMenu(!showUserMenu)}
+        className="fixed bottom-4 right-4 flex items-center space-x-2 px-3 py-2 bg-surface-800/50 hover:bg-surface-800 rounded-xl transition-colors z-40"
+      >
+        <div className="w-8 h-8 rounded-full bg-gradient-to-br from-beyond-purple to-beyond-pink flex items-center justify-center">
+          <span className="text-white text-sm font-semibold">
+            {user?.name?.charAt(0)?.toUpperCase() || 'U'}
+          </span>
+        </div>
+        <ChevronDown className="w-4 h-4 text-surface-400" />
+      </button>
+
+      {/* Create Persona Modal */}
+      <AnimatePresence>
+        {showCreateModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+            onClick={() => setShowCreateModal(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="bg-surface-900 border border-surface-800 rounded-2xl p-6 w-full max-w-md"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between mb-6">
+                <h2 className="text-xl font-bold text-white">Create New Persona</h2>
+                <button
+                  onClick={() => setShowCreateModal(false)}
+                  className="p-2 hover:bg-surface-800 rounded-lg transition-colors"
+                >
+                  <ChevronDown className="w-5 h-5 text-surface-400 rotate-90" />
+                </button>
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-surface-300 mb-2">
-                  Your Relation *
-                </label>
-                <input
-                  type="text"
-                  value={formData.relation}
-                  onChange={(e) => setFormData({ ...formData, relation: e.target.value })}
-                  className="w-full px-4 py-3 bg-surface-800 border border-surface-700 rounded-xl text-white placeholder-surface-500 focus:outline-none focus:ring-2 focus:ring-beyond-purple"
-                  placeholder="e.g., Granddaughter, Son, Friend"
-                />
-              </div>
+              <form onSubmit={(e) => handleCreatePersona(e)} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-surface-300 mb-2">
+                    Persona Name
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.title}
+                    onChange={(e) => setFormData({ ...formData, title: e.target.value })}
+                    className="w-full px-4 py-3 bg-surface-800 border border-surface-700 rounded-xl text-white placeholder-surface-500 focus:outline-none focus:ring-2 focus:ring-beyond-purple"
+                    placeholder="e.g., Grandfather"
+                    required
+                  />
+                </div>
 
-              <div>
-                <label className="block text-sm font-medium text-surface-300 mb-2">
-                  Description
-                </label>
-                <textarea
-                  value={formData.description}
-                  onChange={(e) => setFormData({ ...formData, description: e.target.value })}
-                  className="w-full px-4 py-3 bg-surface-800 border border-surface-700 rounded-xl text-white placeholder-surface-500 focus:outline-none focus:ring-2 focus:ring-beyond-purple resize-none"
-                  rows={3}
-                  placeholder="Tell us about this person..."
-                />
-              </div>
+                <div>
+                  <label className="block text-sm font-medium text-surface-300 mb-2">
+                    Relationship
+                  </label>
+                  <select
+                    value={formData.relation}
+                    onChange={(e) => setFormData({ ...formData, relation: e.target.value })}
+                    className="w-full px-4 py-3 bg-surface-800 border border-surface-700 rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-beyond-purple"
+                    required
+                  >
+                    <option value="">Select relationship</option>
+                    <option value="Grandfather">Grandfather</option>
+                    <option value="Grandmother">Grandmother</option>
+                    <option value="Father">Father</option>
+                    <option value="Mother">Mother</option>
+                    <option value="Husband">Husband</option>
+                    <option value="Wife">Wife</option>
+                    <option value="Son">Son</option>
+                    <option value="Daughter">Daughter</option>
+                    <option value="Brother">Brother</option>
+                    <option value="Sister">Sister</option>
+                    <option value="Friend">Friend</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
 
-              <div>
-                <label className="block text-sm font-medium text-surface-300 mb-2">
-                  Purpose
-                </label>
-                <div className="grid grid-cols-2 gap-3">
-                  {[
-                    { value: 'memorial', label: 'Memorial', icon: Users },
-                    { value: 'therapeutic', label: 'Therapeutic', icon: MessageCircle },
-                    { value: 'educational', label: 'Educational', icon: FileText },
-                    { value: 'entertainment', label: 'Entertainment', icon: Sparkles },
-                  ].map((option) => (
+                <div>
+                  <label className="block text-sm font-medium text-surface-300 mb-2">
+                    Description (Optional)
+                  </label>
+                  <textarea
+                    value={formData.description}
+                    onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                    className="w-full px-4 py-3 bg-surface-800 border border-surface-700 rounded-xl text-white placeholder-surface-500 focus:outline-none focus:ring-2 focus:ring-beyond-purple resize-none"
+                    placeholder="Tell us about this person..."
+                    rows={3}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-surface-300 mb-2">
+                    Purpose
+                  </label>
+                  <div className="grid grid-cols-2 gap-3">
                     <button
-                      key={option.value}
                       type="button"
-                      onClick={() => setFormData({ ...formData, purpose: option.value as typeof formData.purpose })}
+                      onClick={() => setFormData({ ...formData, purpose: 'memorial' })}
                       className={cn(
-                        'p-4 rounded-xl border transition-colors flex items-center space-x-2',
-                        formData.purpose === option.value
-                          ? 'border-beyond-purple bg-beyond-purple/20 text-white'
-                          : 'border-surface-700 text-surface-400 hover:border-surface-600'
+                        'p-3 rounded-xl border text-center transition-colors',
+                        formData.purpose === 'memorial'
+                          ? 'bg-beyond-purple/20 border-beyond-purple text-white'
+                          : 'bg-surface-800/50 border-surface-700 text-surface-300 hover:border-surface-600'
                       )}
                     >
-                      <option.icon className="w-5 h-5" />
-                      <span>{option.label}</span>
+                      <FileText className="w-5 h-5 mx-auto mb-2" />
+                      <span className="text-sm">Memorial</span>
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setFormData({ ...formData, purpose: 'companion' })}
+                      className={cn(
+                        'p-3 rounded-xl border text-center transition-colors',
+                        formData.purpose === 'companion'
+                          ? 'bg-beyond-purple/20 border-beyond-purple text-white'
+                          : 'bg-surface-800/50 border-surface-700 text-surface-300 hover:border-surface-600'
+                      )}
+                    >
+                      <MessageCircle className="w-5 h-5 mx-auto mb-2" />
+                      <span className="text-sm">Companion</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
 
-              <div className="flex space-x-4 pt-4">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateModal(false)}
-                  className="flex-1 py-3 rounded-xl border border-surface-700 text-white hover:bg-surface-800 transition-colors"
-                >
-                  Cancel
-                </button>
                 <button
                   type="submit"
                   disabled={isLoading}
-                  className="flex-1 btn-primary py-3 flex items-center justify-center"
+                  className="w-full btn-primary py-3 flex items-center justify-center space-x-2 mt-6"
                 >
                   {isLoading ? (
-                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      <span>Creating...</span>
+                    </>
                   ) : (
                     <>
-                      <Sparkles className="w-5 h-5 mr-2" />
-                      Create Persona
+                      <Plus className="w-5 h-5" />
+                      <span>Create Persona</span>
                     </>
                   )}
                 </button>
-              </div>
-            </form>
+              </form>
+            </motion.div>
           </motion.div>
-        </div>
-      )}
+        )}
+      </AnimatePresence>
     </div>
   );
 }
